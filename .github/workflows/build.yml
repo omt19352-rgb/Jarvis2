@@ -30,8 +30,8 @@ jobs:
               applicationId 'com.brut.jarvis'
               minSdk 30
               targetSdk 34
-              versionCode 4
-              versionName '4.0'
+              versionCode 5
+              versionName '5.0'
             }
           }
           EOF
@@ -58,6 +58,7 @@ jobs:
             <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
             <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
             <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+            <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
             <uses-permission android:name="com.android.alarm.permission.SET_ALARM"/>
             <queries>
               <intent><action android:name="android.speech.RecognitionService"/></intent>
@@ -77,8 +78,31 @@ jobs:
               </activity>
               <service android:name=".ListenService" android:exported="false"
                        android:foregroundServiceType="microphone"/>
+              <receiver android:name=".BootReceiver" android:exported="true">
+                <intent-filter><action android:name="android.intent.action.BOOT_COMPLETED"/></intent-filter>
+              </receiver>
             </application>
           </manifest>
+          EOF
+
+          cat > app/src/main/java/com/brut/jarvis/BootReceiver.java <<'EOF'
+          package com.brut.jarvis;
+          import android.app.*;
+          import android.content.*;
+
+          public class BootReceiver extends BroadcastReceiver {
+            @Override public void onReceive(Context c, Intent i) {
+              NotificationManager m = c.getSystemService(NotificationManager.class);
+              m.createNotificationChannel(new NotificationChannel("b", "Restart", NotificationManager.IMPORTANCE_DEFAULT));
+              PendingIntent open = PendingIntent.getActivity(c, 0,
+                  new Intent(c, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+              m.notify(2, new Notification.Builder(c, "b")
+                  .setContentTitle("Jarvis is off")
+                  .setContentText("Tap, then tap the sphere to start")
+                  .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                  .setContentIntent(open).setAutoCancel(true).build());
+            }
+          }
           EOF
 
           cat > app/src/main/java/com/brut/jarvis/SphereView.java <<'EOF'
@@ -137,6 +161,14 @@ jobs:
               box.addView(b);
               return b;
             }
+            private void toggle(LinearLayout box, String key, String name, String off, String on) {
+              Button b = button(box, name + (prefs.getBoolean(key, false) ? on : off), () -> {});
+              b.setOnClickListener(v -> {
+                boolean now = !prefs.getBoolean(key, false);
+                prefs.edit().putBoolean(key, now).apply();
+                b.setText(name + (now ? on : off));
+              });
+            }
             private void start(String action) {
               if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                 Toast.makeText(this, "Allow the microphone first", Toast.LENGTH_LONG).show();
@@ -181,6 +213,7 @@ jobs:
               keyBox.setOrientation(LinearLayout.VERTICAL);
               EditText key = new EditText(this);
               key.setHint("Paste your Gemini key");
+              key.setTextColor(0xFFFFFFFF);
               key.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
               keyBox.addView(key);
               button(keyBox, "Save key", () -> {
@@ -193,12 +226,9 @@ jobs:
               if (prefs.contains("key")) keyBox.setVisibility(View.GONE);
               box.addView(keyBox);
 
-              Button lang = button(box, "Language: " + (prefs.getBoolean("hi", false) ? "Hindi" : "English"), () -> {});
-              lang.setOnClickListener(v -> {
-                boolean hi = !prefs.getBoolean("hi", false);
-                prefs.edit().putBoolean("hi", hi).apply();
-                lang.setText("Language: " + (hi ? "Hindi" : "English"));
-              });
+              toggle(box, "hi", "Language: ", "English", "Hindi");
+              button(box, "Next voice", () -> start("voice"));
+              toggle(box, "chatty", "Talk by itself: ", "Off", "On");
               button(box, "Allow opening apps", () -> startActivity(new Intent(
                   Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()))));
               button(box, "Stop", () -> stopService(new Intent(this, ListenService.class)));
@@ -233,16 +263,18 @@ jobs:
 
           public class ListenService extends Service implements RecognitionListener {
             static String status = "Off. Tap the sphere.";
-            static String log = "Tap the sphere, or say Brut.";
+            static String log = "Tap the sphere, or say Hey Brut.";
             private final Handler main = new Handler(Looper.getMainLooper());
             private final Runnable listen = this::listen;
+            private final Runnable chatter = this::chatter;
             private final ArrayList<JSONObject> history = new ArrayList<>();
             private SpeechRecognizer rec;
             private TextToSpeech tts;
             private long awakeUntil = 0;
-            private boolean alive = true, busy = false;
+            private boolean alive = true, busy = false, ready = false, expectReply = false;
 
-            private boolean hindi() { return getSharedPreferences("j", MODE_PRIVATE).getBoolean("hi", false); }
+            private boolean flag(String k) { return getSharedPreferences("j", MODE_PRIVATE).getBoolean(k, false); }
+            private boolean hindi() { return flag("hi"); }
             private static void note(String line) {
               log = log + "\n\n" + line;
               if (log.length() > 4000) log = log.substring(log.length() - 4000);
@@ -254,26 +286,65 @@ jobs:
               getSystemService(NotificationManager.class).createNotificationChannel(c);
               Notification n = new Notification.Builder(this, "j")
                   .setContentTitle("Jarvis is listening")
-                  .setContentText("Say Brut")
+                  .setContentText("Say Hey Brut")
                   .setSmallIcon(android.R.drawable.ic_btn_speak_now)
                   .build();
               startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
-              tts = new TextToSpeech(this, s -> {});
+              tts = new TextToSpeech(this, s -> ready = true);
               tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
                 public void onStart(String id) {}
-                public void onDone(String id) { again(300); }
+                public void onDone(String id) {
+                  if (expectReply) { expectReply = false; awakeUntil = System.currentTimeMillis() + 10000; }
+                  again(300);
+                }
                 public void onError(String id) { again(300); }
               });
               again(500);
+              main.postDelayed(chatter, 30 * 60000);
             }
 
             @Override public int onStartCommand(Intent i, int flags, int id) {
-              if (i != null && "talk".equals(i.getAction()) && !busy) {
+              String action = i == null ? "" : String.valueOf(i.getAction());
+              if (action.equals("talk") && !busy) {
                 awakeUntil = System.currentTimeMillis() + 10000;
                 tts.stop();
                 again(100);
               }
+              if (action.equals("voice")) main.postDelayed(this::nextVoice, ready ? 0 : 2000);
               return START_NOT_STICKY;
+            }
+
+            private Locale locale() { return new Locale(hindi() ? "hi" : "en", "IN"); }
+
+            private ArrayList<Voice> voices() {
+              ArrayList<Voice> list = new ArrayList<>();
+              try {
+                for (Voice v : tts.getVoices())
+                  if (v.getLocale().getLanguage().equals(locale().getLanguage())
+                      && !v.getFeatures().contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)) list.add(v);
+              } catch (Exception e) {}
+              list.sort((a, b) -> a.getName().compareTo(b.getName()));
+              return list;
+            }
+
+            private void nextVoice() {
+              if (busy) return;
+              ArrayList<Voice> list = voices();
+              if (list.isEmpty()) { say("No other voices found on this phone"); return; }
+              String saved = getSharedPreferences("j", MODE_PRIVATE).getString("voice" + hindi(), "");
+              int next = 0;
+              for (int i = 0; i < list.size(); i++)
+                if (list.get(i).getName().equals(saved)) next = (i + 1) % list.size();
+              getSharedPreferences("j", MODE_PRIVATE).edit().putString("voice" + hindi(), list.get(next).getName()).apply();
+              say("This is voice " + (next + 1) + " of " + list.size());
+            }
+
+            private void chatter() {
+              main.postDelayed(chatter, 30 * 60000);
+              int hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
+              if (!flag("chatty") || busy || tts.isSpeaking() || hour < 8 || hour >= 21) return;
+              expectReply = true;
+              think("Start a short friendly chat. Share one useful idea or fun fact, then ask me a question.");
             }
 
             private void again(long ms) {
@@ -288,7 +359,7 @@ jobs:
 
             private void listen() {
               quiet();
-              status = System.currentTimeMillis() < awakeUntil ? "Listening… speak now" : "Listening… say Brut";
+              status = System.currentTimeMillis() < awakeUntil ? "Listening… speak now" : "Listening… say Hey Brut";
               rec = SpeechRecognizer.createSpeechRecognizer(this);
               rec.setRecognitionListener(this);
               rec.startListening(new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
@@ -302,7 +373,9 @@ jobs:
               status = "Speaking…";
               note("Jarvis: " + text);
               quiet();
-              tts.setLanguage(new Locale(hindi() ? "hi" : "en", "IN"));
+              tts.setLanguage(locale());
+              String saved = getSharedPreferences("j", MODE_PRIVATE).getString("voice" + hindi(), "");
+              for (Voice v : voices()) if (v.getName().equals(saved)) tts.setVoice(v);
               if (text.length() > 3000) text = text.substring(0, 3000);
               if (tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "a") != TextToSpeech.SUCCESS) again(1000);
             }
@@ -385,7 +458,10 @@ jobs:
 
             private void answer(String q) {
               note("You: " + q);
-              if (command(q)) return;
+              if (!command(q)) think(q);
+            }
+
+            private void think(String q) {
               String key = getSharedPreferences("j", MODE_PRIVATE).getString("key", "");
               if (key.isEmpty()) { say("Please save your key in the app first"); return; }
               busy = true;
@@ -393,8 +469,8 @@ jobs:
               quiet();
               JSONObject asked = turn("user", q);
               JSONArray talk = new JSONArray(history).put(asked);
-              String rule = "You are Jarvis, a friendly voice assistant. Reply in " + (hindi() ? "Hindi" : "English")
-                  + " in two or three short spoken sentences, without symbols.";
+              String rule = "You are Jarvis, a friendly, curious voice assistant who enjoys sharing ideas. Reply in "
+                  + (hindi() ? "Hindi" : "English") + " in two or three short spoken sentences, without symbols.";
               new Thread(() -> {
                 String reply = ask(key, rule, talk, "gemini-4-hydrogen");
                 if (reply == null) reply = ask(key, rule, talk, "gemini-3.8-flash");
@@ -471,6 +547,7 @@ jobs:
             @Override public void onDestroy() {
               alive = false;
               status = "Off. Tap the sphere.";
+              main.removeCallbacks(chatter);
               quiet();
               tts.shutdown();
               super.onDestroy();
@@ -483,3 +560,4 @@ jobs:
         with:
           name: jarvis-apk
           path: app/build/outputs/apk/debug/app-debug.apk
+         
