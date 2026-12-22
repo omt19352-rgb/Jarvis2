@@ -13,7 +13,7 @@ jobs:
           gradle-version: '8.7'
       - name: Write the app
         run: |
-          mkdir -p app/src/main/java/com/brut/jarvis
+          mkdir -p app/src/main/java/com/brut/jarvis app/src/main/res/drawable
 
           cat > settings.gradle <<'EOF'
           pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
@@ -30,10 +30,24 @@ jobs:
               applicationId 'com.brut.jarvis'
               minSdk 30
               targetSdk 34
-              versionCode 3
-              versionName '3.0'
+              versionCode 4
+              versionName '4.0'
             }
           }
+          EOF
+
+          python3 <<'EOF'
+          import math
+          s = '<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">'
+          s += '<path android:fillColor="#000000" android:pathData="M0,0h108v108h-108z"/>'
+          for i in range(140):
+              y = 1 - 2 * (i + 0.5) / 140
+              a = i * 2.39996
+              w = math.sqrt(1 - y * y)
+              x, z = math.cos(a) * w, math.sin(a) * w
+              r = 0.8 + 0.7 * (z + 1) / 2
+              s += '<path android:fillColor="#4DB3FF" android:pathData="M%.1f,%.1fa%.1f,%.1f 0 1,0 %.1f,0a%.1f,%.1f 0 1,0 %.1f,0z"/>' % (54 + 32 * x - r, 54 + 32 * y, r, r, 2 * r, r, r, -2 * r)
+          open("app/src/main/res/drawable/icon.xml", "w").write(s + "</vector>")
           EOF
 
           cat > app/src/main/AndroidManifest.xml <<'EOF'
@@ -43,11 +57,17 @@ jobs:
             <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
             <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
             <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+            <uses-permission android:name="com.android.alarm.permission.SET_ALARM"/>
             <queries>
               <intent><action android:name="android.speech.RecognitionService"/></intent>
               <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>
+              <intent>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+              </intent>
             </queries>
-            <application android:label="Jarvis" android:allowBackup="false"
+            <application android:label="Jarvis" android:icon="@drawable/icon" android:allowBackup="false"
                          android:theme="@android:style/Theme.Material.NoActionBar">
               <activity android:name=".MainActivity" android:exported="true">
                 <intent-filter>
@@ -61,49 +81,68 @@ jobs:
           </manifest>
           EOF
 
+          cat > app/src/main/java/com/brut/jarvis/SphereView.java <<'EOF'
+          package com.brut.jarvis;
+          import android.content.Context;
+          import android.graphics.*;
+          import android.view.View;
+
+          public class SphereView extends View {
+            private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+            private double turn = 0;
+            public SphereView(Context c) { super(c); }
+            @Override protected void onDraw(Canvas c) {
+              String s = ListenService.status;
+              boolean off = s.startsWith("Off"), think = s.startsWith("Think"), speak = s.startsWith("Speak");
+              turn += off ? 0.005 : think ? 0.09 : 0.025;
+              double pulse = speak ? 1 + 0.08 * Math.sin(System.currentTimeMillis() / 90.0) : 1;
+              float size = (float) (Math.min(getWidth(), getHeight()) * 0.42 * pulse);
+              int color = think ? 0xFFFFC857 : speak ? 0xFF5CFFB0 : 0xFF4DB3FF;
+              for (int i = 0; i < 260; i++) {
+                double y = 1 - 2 * (i + 0.5) / 260, a = i * 2.39996 + turn, w = Math.sqrt(1 - y * y);
+                double x = Math.cos(a) * w, z = Math.sin(a) * w;
+                p.setColor(color);
+                p.setAlpha((int) (60 + 195 * (z + 1) / 2));
+                c.drawCircle(getWidth() / 2f + (float) x * size, getHeight() / 2f + (float) y * size,
+                    (float) (2 + 4 * (z + 1) / 2), p);
+              }
+              postInvalidateDelayed(33);
+            }
+          }
+          EOF
+
           cat > app/src/main/java/com/brut/jarvis/MainActivity.java <<'EOF'
           package com.brut.jarvis;
           import android.Manifest;
           import android.app.Activity;
-          import android.content.Intent;
+          import android.content.*;
           import android.content.pm.PackageManager;
-          import android.graphics.drawable.GradientDrawable;
+          import android.net.Uri;
           import android.os.*;
+          import android.provider.Settings;
           import android.text.InputType;
           import android.view.*;
           import android.widget.*;
 
           public class MainActivity extends Activity {
-            private static final int BG = 0xFF0A0F1A, CARD = 0xFF162033, BLUE = 0xFF4DB3FF, WHITE = 0xFFE8EEFC;
             private final Handler handler = new Handler(Looper.getMainLooper());
             private TextView status, chat;
             private ScrollView scroll;
+            private SharedPreferences prefs;
 
-            private GradientDrawable round(int color) {
-              GradientDrawable d = new GradientDrawable();
-              d.setColor(color);
-              d.setCornerRadius(48);
-              return d;
-            }
-            private TextView text(LinearLayout box, String s, int size, int color) {
-              TextView t = new TextView(this);
-              t.setText(s);
-              t.setTextSize(size);
-              t.setTextColor(color);
-              t.setGravity(Gravity.CENTER);
-              box.addView(t);
-              return t;
-            }
-            private Button button(LinearLayout box, String name, int color, Runnable action) {
+            private Button button(LinearLayout box, String name, Runnable action) {
               Button b = new Button(this);
               b.setText(name);
-              b.setTextColor(color == BLUE ? BG : WHITE);
-              b.setBackground(round(color));
               b.setOnClickListener(v -> action.run());
-              LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
-              p.topMargin = 24;
-              box.addView(b, p);
+              box.addView(b);
               return b;
+            }
+            private void start(String action) {
+              if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                Toast.makeText(this, "Allow the microphone first", Toast.LENGTH_LONG).show();
+                return;
+              }
+              startForegroundService(new Intent(this, ListenService.class).setAction(action));
             }
             private final Runnable refresh = new Runnable() {
               public void run() {
@@ -112,57 +151,58 @@ jobs:
                   chat.setText(ListenService.log);
                   scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
                 }
-                handler.postDelayed(this, 500);
+                handler.postDelayed(this, 400);
               }
             };
 
             @Override protected void onCreate(Bundle state) {
               super.onCreate(state);
+              prefs = getSharedPreferences("j", MODE_PRIVATE);
               LinearLayout box = new LinearLayout(this);
               box.setOrientation(LinearLayout.VERTICAL);
-              box.setPadding(48, 96, 48, 48);
-              box.setBackgroundColor(BG);
-              text(box, "◉ JARVIS", 34, BLUE);
-              status = text(box, "", 16, WHITE);
+              box.setPadding(32, 80, 32, 32);
+              box.setBackgroundColor(0xFF000000);
 
+              SphereView sphere = new SphereView(this);
+              sphere.setOnClickListener(v -> start("talk"));
+              box.addView(sphere, new LinearLayout.LayoutParams(-1, 0, 1));
+              status = new TextView(this);
+              status.setGravity(Gravity.CENTER);
+              status.setTextColor(0xFF4DB3FF);
+              box.addView(status);
               scroll = new ScrollView(this);
-              scroll.setBackground(round(CARD));
               chat = new TextView(this);
-              chat.setTextSize(18);
-              chat.setTextColor(WHITE);
-              chat.setPadding(40, 40, 40, 40);
+              chat.setTextSize(17);
+              chat.setTextColor(0xFFE8EEFC);
               scroll.addView(chat);
-              LinearLayout.LayoutParams big = new LinearLayout.LayoutParams(-1, 0, 1);
-              big.topMargin = 32;
-              box.addView(scroll, big);
+              box.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
 
               LinearLayout keyBox = new LinearLayout(this);
               keyBox.setOrientation(LinearLayout.VERTICAL);
               EditText key = new EditText(this);
               key.setHint("Paste your Gemini key");
-              key.setTextColor(WHITE);
-              key.setHintTextColor(0xFF8894AA);
               key.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
               keyBox.addView(key);
-              button(keyBox, "Save key", BLUE, () -> {
+              button(keyBox, "Save key", () -> {
                 String k = key.getText().toString().trim();
                 if (k.isEmpty()) return;
-                getSharedPreferences("j", MODE_PRIVATE).edit().putString("key", k).apply();
+                prefs.edit().putString("key", k).apply();
                 key.setText("");
                 keyBox.setVisibility(View.GONE);
-                Toast.makeText(this, "Key saved", Toast.LENGTH_SHORT).show();
               });
-              if (getSharedPreferences("j", MODE_PRIVATE).contains("key")) keyBox.setVisibility(View.GONE);
+              if (prefs.contains("key")) keyBox.setVisibility(View.GONE);
               box.addView(keyBox);
 
-              button(box, "Listen", BLUE, () -> {
-                if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
-                  startForegroundService(new Intent(this, ListenService.class));
-                else
-                  Toast.makeText(this, "Allow the microphone first", Toast.LENGTH_LONG).show();
+              Button lang = button(box, "Language: " + (prefs.getBoolean("hi", false) ? "Hindi" : "English"), () -> {});
+              lang.setOnClickListener(v -> {
+                boolean hi = !prefs.getBoolean("hi", false);
+                prefs.edit().putBoolean("hi", hi).apply();
+                lang.setText("Language: " + (hi ? "Hindi" : "English"));
               });
-              button(box, "Stop", CARD, () -> stopService(new Intent(this, ListenService.class)));
-              button(box, "Change key", BG, () -> keyBox.setVisibility(View.VISIBLE));
+              button(box, "Allow opening apps", () -> startActivity(new Intent(
+                  Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()))));
+              button(box, "Stop", () -> stopService(new Intent(this, ListenService.class)));
+              button(box, "Change key", () -> keyBox.setVisibility(View.VISIBLE));
               setContentView(box);
               requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO,
                   "android.permission.POST_NOTIFICATIONS"}, 1);
@@ -176,8 +216,11 @@ jobs:
           package com.brut.jarvis;
           import android.app.*;
           import android.content.Intent;
-          import android.content.pm.ServiceInfo;
+          import android.content.pm.*;
+          import android.hardware.camera2.CameraManager;
           import android.os.*;
+          import android.provider.AlarmClock;
+          import android.provider.Settings;
           import android.speech.*;
           import android.speech.tts.*;
           import java.io.*;
@@ -185,18 +228,21 @@ jobs:
           import java.nio.charset.StandardCharsets;
           import java.text.SimpleDateFormat;
           import java.util.*;
+          import java.util.regex.*;
           import org.json.*;
 
           public class ListenService extends Service implements RecognitionListener {
-            static String status = "Off. Tap Listen.";
-            static String log = "Say: Brut, why is the sky blue?";
+            static String status = "Off. Tap the sphere.";
+            static String log = "Tap the sphere, or say Brut.";
             private final Handler main = new Handler(Looper.getMainLooper());
             private final Runnable listen = this::listen;
+            private final ArrayList<JSONObject> history = new ArrayList<>();
             private SpeechRecognizer rec;
             private TextToSpeech tts;
             private long awakeUntil = 0;
-            private boolean alive = true;
+            private boolean alive = true, busy = false;
 
+            private boolean hindi() { return getSharedPreferences("j", MODE_PRIVATE).getBoolean("hi", false); }
             private static void note(String line) {
               log = log + "\n\n" + line;
               if (log.length() > 4000) log = log.substring(log.length() - 4000);
@@ -221,50 +267,149 @@ jobs:
               again(500);
             }
 
+            @Override public int onStartCommand(Intent i, int flags, int id) {
+              if (i != null && "talk".equals(i.getAction()) && !busy) {
+                awakeUntil = System.currentTimeMillis() + 10000;
+                tts.stop();
+                again(100);
+              }
+              return START_NOT_STICKY;
+            }
+
             private void again(long ms) {
               main.removeCallbacks(listen);
               main.postDelayed(listen, ms);
             }
 
+            private void quiet() {
+              main.removeCallbacks(listen);
+              if (rec != null) { rec.destroy(); rec = null; }
+            }
+
             private void listen() {
-              status = "Listening… say Brut";
-              if (rec != null) rec.destroy();
+              quiet();
+              status = System.currentTimeMillis() < awakeUntil ? "Listening… speak now" : "Listening… say Brut";
               rec = SpeechRecognizer.createSpeechRecognizer(this);
               rec.setRecognitionListener(this);
               rec.startListening(new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-                  .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM));
+                  .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                  .putExtra(RecognizerIntent.EXTRA_LANGUAGE, hindi() ? "hi-IN" : "en-IN"));
             }
 
             private void say(String text) {
               if (!alive) return;
+              busy = false;
               status = "Speaking…";
               note("Jarvis: " + text);
-              main.removeCallbacks(listen);
-              if (rec != null) { rec.destroy(); rec = null; }
+              quiet();
+              tts.setLanguage(new Locale(hindi() ? "hi" : "en", "IN"));
               if (text.length() > 3000) text = text.substring(0, 3000);
               if (tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "a") != TextToSpeech.SUCCESS) again(1000);
             }
 
+            private void open(Intent i, String done) {
+              if (!Settings.canDrawOverlays(this)) { say("First tap Allow opening apps in Jarvis"); return; }
+              try {
+                startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                say(done);
+              } catch (Exception e) { say("Sorry, I could not open that"); }
+            }
+
+            private boolean command(String q) {
+              if (q.contains("what's the time") || q.contains("what is the time") || q.contains("time now")
+                  || q.contains("कितने बजे")) {
+                say(new SimpleDateFormat("h:mm a", Locale.ENGLISH).format(new Date()));
+                return true;
+              }
+              if (q.contains("torch") || q.contains("flashlight") || q.contains("टॉर्च")) {
+                boolean off = q.matches(".*\\boff\\b.*") || q.contains("बंद");
+                boolean on = q.matches(".*\\bon\\b.*") || q.contains("चालू") || q.contains("जला");
+                if (!on && !off) return false;
+                try {
+                  CameraManager cm = getSystemService(CameraManager.class);
+                  cm.setTorchMode(cm.getCameraIdList()[0], !off);
+                  say(off ? "Torch off" : "Torch on");
+                } catch (Exception e) { say("I could not use the torch"); }
+                return true;
+              }
+              if (q.contains("set") && q.contains("timer")) {
+                Matcher m = Pattern.compile("(\\d{1,3}) *(second|minute|hour)").matcher(q);
+                if (!m.find()) { say("Say, set a timer for 5 minutes"); return true; }
+                int unit = m.group(2).equals("hour") ? 3600 : m.group(2).equals("minute") ? 60 : 1;
+                open(new Intent(AlarmClock.ACTION_SET_TIMER)
+                    .putExtra(AlarmClock.EXTRA_LENGTH, Integer.parseInt(m.group(1)) * unit)
+                    .putExtra(AlarmClock.EXTRA_SKIP_UI, true), "Timer started");
+                return true;
+              }
+              if (q.contains("set") && q.contains("alarm")) {
+                Matcher m = Pattern.compile("(\\d{1,2})(?:[:. ](\\d\\d))? *(a\\.?m|p\\.?m)?").matcher(q);
+                if (m.find()) {
+                  int h = Integer.parseInt(m.group(1));
+                  int min = m.group(2) == null ? 0 : Integer.parseInt(m.group(2));
+                  if (m.group(3) != null) h = h % 12 + (m.group(3).startsWith("p") ? 12 : 0);
+                  if (h < 24 && min < 60) {
+                    open(new Intent(AlarmClock.ACTION_SET_ALARM)
+                        .putExtra(AlarmClock.EXTRA_HOUR, h)
+                        .putExtra(AlarmClock.EXTRA_MINUTES, min)
+                        .putExtra(AlarmClock.EXTRA_SKIP_UI, true),
+                        String.format(Locale.ENGLISH, "Alarm set for %d:%02d", h, min));
+                    return true;
+                  }
+                }
+                say("Say, set an alarm for 6 30 a m");
+                return true;
+              }
+              if (q.startsWith("open ")) {
+                String name = q.substring(5).trim();
+                PackageManager pm = getPackageManager();
+                Intent all = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+                ResolveInfo found = null;
+                for (ResolveInfo r : pm.queryIntentActivities(all, 0)) {
+                  String label = r.loadLabel(pm).toString().toLowerCase();
+                  if (label.equals(name)) { found = r; break; }
+                  if (found == null && label.contains(name)) found = r;
+                }
+                if (found == null) say("I could not find " + name);
+                else open(pm.getLaunchIntentForPackage(found.activityInfo.packageName), "Opening " + name);
+                return true;
+              }
+              return false;
+            }
+
+            private static JSONObject turn(String role, String text) {
+              try {
+                return new JSONObject().put("role", role)
+                    .put("parts", new JSONArray().put(new JSONObject().put("text", text)));
+              } catch (JSONException e) { return new JSONObject(); }
+            }
+
             private void answer(String q) {
               note("You: " + q);
-              if (q.contains("what's the time") || q.contains("what is the time")) {
-                say("It is " + new SimpleDateFormat("h:mm a", Locale.getDefault()).format(new Date()));
-                return;
-              }
+              if (command(q)) return;
               String key = getSharedPreferences("j", MODE_PRIVATE).getString("key", "");
               if (key.isEmpty()) { say("Please save your key in the app first"); return; }
+              busy = true;
               status = "Thinking…";
-              main.removeCallbacks(listen);
-              if (rec != null) { rec.destroy(); rec = null; }
+              quiet();
+              JSONObject asked = turn("user", q);
+              JSONArray talk = new JSONArray(history).put(asked);
+              String rule = "You are Jarvis, a friendly voice assistant. Reply in " + (hindi() ? "Hindi" : "English")
+                  + " in two or three short spoken sentences, without symbols.";
               new Thread(() -> {
-                String reply = ask(key, q, "gemini-4-hydrogen");
-                if (reply == null) reply = ask(key, q, "gemini-3.8-flash");
-                String out = reply == null ? "Sorry, I could not get an answer. Check your internet and key." : reply;
-                main.post(() -> say(out));
+                String reply = ask(key, rule, talk, "gemini-4-hydrogen");
+                if (reply == null) reply = ask(key, rule, talk, "gemini-3.8-flash");
+                String out = reply;
+                main.post(() -> {
+                  if (out == null) { say("Sorry, I could not get an answer. Check your internet and key."); return; }
+                  history.add(asked);
+                  history.add(turn("model", out));
+                  while (history.size() > 10) history.remove(0);
+                  say(out);
+                });
               }).start();
             }
 
-            private String ask(String key, String q, String model) {
+            private String ask(String key, String rule, JSONArray talk, String model) {
               try {
                 HttpURLConnection h = (HttpURLConnection) new URL(
                     "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent").openConnection();
@@ -273,9 +418,10 @@ jobs:
                 h.setDoOutput(true);
                 h.setRequestProperty("Content-Type", "application/json");
                 h.setRequestProperty("x-goog-api-key", key);
-                String prompt = "You are Jarvis. Answer in two short spoken sentences, without symbols. Question: " + q;
-                JSONObject body = new JSONObject().put("contents", new JSONArray().put(
-                    new JSONObject().put("parts", new JSONArray().put(new JSONObject().put("text", prompt)))));
+                JSONObject body = new JSONObject()
+                    .put("system_instruction", new JSONObject().put("parts",
+                        new JSONArray().put(new JSONObject().put("text", rule))))
+                    .put("contents", talk);
                 try (OutputStream os = h.getOutputStream()) {
                   os.write(body.toString().getBytes(StandardCharsets.UTF_8));
                 }
@@ -290,15 +436,13 @@ jobs:
                 StringBuilder text = new StringBuilder();
                 for (int i = 0; i < parts.length(); i++) text.append(parts.getJSONObject(i).optString("text"));
                 return text.length() == 0 ? null : text.toString();
-              } catch (Exception e) {
-                return null;
-              }
+              } catch (Exception e) { return null; }
             }
 
             @Override public void onResults(Bundle r) {
               ArrayList<String> list = r.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
               String t = (list == null || list.isEmpty()) ? "" : list.get(0).toLowerCase();
-              String[] parts = t.split("\\b(brut|brute|broot)\\b", 2);
+              String[] parts = t.split("\\bbrut\\b|\\bbrute\\b|\\bbroot\\b|ब्रूट|ब्रुट", 2);
               if (parts.length == 2) {
                 String q = parts[1].trim();
                 if (q.isEmpty()) { awakeUntil = System.currentTimeMillis() + 8000; say("Yes?"); }
@@ -326,9 +470,8 @@ jobs:
 
             @Override public void onDestroy() {
               alive = false;
-              status = "Off. Tap Listen.";
-              main.removeCallbacks(listen);
-              if (rec != null) rec.destroy();
+              status = "Off. Tap the sphere.";
+              quiet();
               tts.shutdown();
               super.onDestroy();
             }
