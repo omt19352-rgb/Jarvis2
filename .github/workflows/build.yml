@@ -30,14 +30,15 @@ jobs:
               applicationId 'com.brut.jarvis'
               minSdk 30
               targetSdk 34
-              versionCode 1
-              versionName '1.0'
+              versionCode 2
+              versionName '2.0'
             }
           }
           EOF
 
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
             <uses-permission android:name="android.permission.RECORD_AUDIO"/>
             <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
             <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
@@ -46,7 +47,7 @@ jobs:
               <intent><action android:name="android.speech.RecognitionService"/></intent>
               <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>
             </queries>
-            <application android:label="Jarvis">
+            <application android:label="Jarvis" android:allowBackup="false">
               <activity android:name=".MainActivity" android:exported="true">
                 <intent-filter>
                   <action android:name="android.intent.action.MAIN"/>
@@ -66,27 +67,39 @@ jobs:
           import android.content.Intent;
           import android.content.pm.PackageManager;
           import android.os.Bundle;
+          import android.text.InputType;
           import android.widget.*;
 
           public class MainActivity extends Activity {
-            @Override protected void onCreate(Bundle b) {
-              super.onCreate(b);
+            private void button(LinearLayout box, String name, Runnable action) {
+              Button b = new Button(this);
+              b.setText(name);
+              b.setOnClickListener(v -> action.run());
+              box.addView(b);
+            }
+            @Override protected void onCreate(Bundle state) {
+              super.onCreate(state);
               LinearLayout box = new LinearLayout(this);
               box.setOrientation(LinearLayout.VERTICAL);
-              box.setPadding(48, 200, 48, 48);
-              Button start = new Button(this);
-              start.setText("Listen");
-              start.setOnClickListener(v -> {
+              box.setPadding(48, 100, 48, 48);
+              EditText key = new EditText(this);
+              key.setHint("Paste your Gemini key");
+              key.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+              box.addView(key);
+              button(box, "Save key", () -> {
+                String k = key.getText().toString().trim();
+                if (k.isEmpty()) return;
+                getSharedPreferences("j", MODE_PRIVATE).edit().putString("key", k).apply();
+                key.setText("");
+                Toast.makeText(this, "Key saved", Toast.LENGTH_SHORT).show();
+              });
+              button(box, "Listen", () -> {
                 if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
                   startForegroundService(new Intent(this, ListenService.class));
                 else
-                  Toast.makeText(this, "Allow the microphone, then tap Listen", Toast.LENGTH_LONG).show();
+                  Toast.makeText(this, "Allow the microphone first", Toast.LENGTH_LONG).show();
               });
-              Button stop = new Button(this);
-              stop.setText("Stop");
-              stop.setOnClickListener(v -> stopService(new Intent(this, ListenService.class)));
-              box.addView(start);
-              box.addView(stop);
+              button(box, "Stop", () -> stopService(new Intent(this, ListenService.class)));
               setContentView(box);
               requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO,
                   "android.permission.POST_NOTIFICATIONS"}, 1);
@@ -102,8 +115,12 @@ jobs:
           import android.os.*;
           import android.speech.*;
           import android.speech.tts.*;
+          import java.io.*;
+          import java.net.*;
+          import java.nio.charset.StandardCharsets;
           import java.text.SimpleDateFormat;
           import java.util.*;
+          import org.json.*;
 
           public class ListenService extends Service implements RecognitionListener {
             private final Handler main = new Handler(Looper.getMainLooper());
@@ -111,6 +128,7 @@ jobs:
             private SpeechRecognizer rec;
             private TextToSpeech tts;
             private long awakeUntil = 0;
+            private boolean alive = true;
 
             @Override public void onCreate() {
               super.onCreate();
@@ -145,16 +163,59 @@ jobs:
             }
 
             private void say(String text) {
+              if (!alive) return;
               main.removeCallbacks(listen);
               if (rec != null) { rec.destroy(); rec = null; }
+              if (text.length() > 3000) text = text.substring(0, 3000);
               if (tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "a") != TextToSpeech.SUCCESS) again(1000);
             }
 
             private void answer(String q) {
-              if (q.contains("time"))
+              if (q.contains("what's the time") || q.contains("what is the time")) {
                 say("It is " + new SimpleDateFormat("h:mm a", Locale.getDefault()).format(new Date()));
-              else
-                say("You said " + q);
+                return;
+              }
+              String key = getSharedPreferences("j", MODE_PRIVATE).getString("key", "");
+              if (key.isEmpty()) { say("Please save your key in the app first"); return; }
+              main.removeCallbacks(listen);
+              if (rec != null) { rec.destroy(); rec = null; }
+              new Thread(() -> {
+                String reply = ask(key, q, "gemini-4-hydrogen");
+                if (reply == null) reply = ask(key, q, "gemini-3.8-flash");
+                String out = reply == null ? "Sorry, I could not get an answer. Check your internet and key." : reply;
+                main.post(() -> say(out));
+              }).start();
+            }
+
+            private String ask(String key, String q, String model) {
+              try {
+                HttpURLConnection h = (HttpURLConnection) new URL(
+                    "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent").openConnection();
+                h.setConnectTimeout(15000);
+                h.setReadTimeout(30000);
+                h.setDoOutput(true);
+                h.setRequestProperty("Content-Type", "application/json");
+                h.setRequestProperty("x-goog-api-key", key);
+                String prompt = "You are Jarvis. Answer in two short spoken sentences, without symbols. Question: " + q;
+                JSONObject body = new JSONObject().put("contents", new JSONArray().put(
+                    new JSONObject().put("parts", new JSONArray().put(new JSONObject().put("text", prompt)))));
+                try (OutputStream os = h.getOutputStream()) {
+                  os.write(body.toString().getBytes(StandardCharsets.UTF_8));
+                }
+                if (h.getResponseCode() != 200) return null;
+                StringBuilder s = new StringBuilder();
+                try (BufferedReader r = new BufferedReader(new InputStreamReader(h.getInputStream(), StandardCharsets.UTF_8))) {
+                  String line;
+                  while ((line = r.readLine()) != null) s.append(line);
+                }
+                JSONArray parts = new JSONObject(s.toString()).getJSONArray("candidates")
+                    .getJSONObject(0).getJSONObject("content").getJSONArray("parts");
+                StringBuilder text = new StringBuilder();
+                for (int i = 0; i < parts.length(); i++) text.append(parts.getJSONObject(i).optString("text"));
+                return text.length() == 0 ? null : text.toString();
+              } catch (Exception e) {
+                return null;
+              }
             }
 
             @Override public void onResults(Bundle r) {
@@ -187,6 +248,7 @@ jobs:
             @Override public IBinder onBind(Intent i) { return null; }
 
             @Override public void onDestroy() {
+              alive = false;
               main.removeCallbacks(listen);
               if (rec != null) rec.destroy();
               tts.shutdown();
