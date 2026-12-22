@@ -1,0 +1,202 @@
+name: Build Jarvis APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Write the app
+        run: |
+          mkdir -p app/src/main/java/com/brut/jarvis
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'com.brut.jarvis'
+            compileSdk 34
+            defaultConfig {
+              applicationId 'com.brut.jarvis'
+              minSdk 30
+              targetSdk 34
+              versionCode 1
+              versionName '1.0'
+            }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <queries>
+              <intent><action android:name="android.speech.RecognitionService"/></intent>
+              <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>
+            </queries>
+            <application android:label="Jarvis">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".ListenService" android:exported="false"
+                       android:foregroundServiceType="microphone"/>
+            </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/brut/jarvis/MainActivity.java <<'EOF'
+          package com.brut.jarvis;
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.os.Bundle;
+          import android.widget.*;
+
+          public class MainActivity extends Activity {
+            @Override protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              LinearLayout box = new LinearLayout(this);
+              box.setOrientation(LinearLayout.VERTICAL);
+              box.setPadding(48, 200, 48, 48);
+              Button start = new Button(this);
+              start.setText("Listen");
+              start.setOnClickListener(v -> {
+                if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
+                  startForegroundService(new Intent(this, ListenService.class));
+                else
+                  Toast.makeText(this, "Allow the microphone, then tap Listen", Toast.LENGTH_LONG).show();
+              });
+              Button stop = new Button(this);
+              stop.setText("Stop");
+              stop.setOnClickListener(v -> stopService(new Intent(this, ListenService.class)));
+              box.addView(start);
+              box.addView(stop);
+              setContentView(box);
+              requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO,
+                  "android.permission.POST_NOTIFICATIONS"}, 1);
+            }
+          }
+          EOF
+
+          cat > app/src/main/java/com/brut/jarvis/ListenService.java <<'EOF'
+          package com.brut.jarvis;
+          import android.app.*;
+          import android.content.Intent;
+          import android.content.pm.ServiceInfo;
+          import android.os.*;
+          import android.speech.*;
+          import android.speech.tts.*;
+          import java.text.SimpleDateFormat;
+          import java.util.*;
+
+          public class ListenService extends Service implements RecognitionListener {
+            private final Handler main = new Handler(Looper.getMainLooper());
+            private final Runnable listen = this::listen;
+            private SpeechRecognizer rec;
+            private TextToSpeech tts;
+            private long awakeUntil = 0;
+
+            @Override public void onCreate() {
+              super.onCreate();
+              NotificationChannel c = new NotificationChannel("j", "Listening", NotificationManager.IMPORTANCE_LOW);
+              getSystemService(NotificationManager.class).createNotificationChannel(c);
+              Notification n = new Notification.Builder(this, "j")
+                  .setContentTitle("Jarvis is listening")
+                  .setContentText("Say Brut")
+                  .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                  .build();
+              startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+              tts = new TextToSpeech(this, s -> {});
+              tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                public void onStart(String id) {}
+                public void onDone(String id) { again(300); }
+                public void onError(String id) { again(300); }
+              });
+              again(500);
+            }
+
+            private void again(long ms) {
+              main.removeCallbacks(listen);
+              main.postDelayed(listen, ms);
+            }
+
+            private void listen() {
+              if (rec != null) rec.destroy();
+              rec = SpeechRecognizer.createSpeechRecognizer(this);
+              rec.setRecognitionListener(this);
+              rec.startListening(new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                  .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM));
+            }
+
+            private void say(String text) {
+              main.removeCallbacks(listen);
+              if (rec != null) { rec.destroy(); rec = null; }
+              if (tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "a") != TextToSpeech.SUCCESS) again(1000);
+            }
+
+            private void answer(String q) {
+              if (q.contains("time"))
+                say("It is " + new SimpleDateFormat("h:mm a", Locale.getDefault()).format(new Date()));
+              else
+                say("You said " + q);
+            }
+
+            @Override public void onResults(Bundle r) {
+              ArrayList<String> list = r.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+              String t = (list == null || list.isEmpty()) ? "" : list.get(0).toLowerCase();
+              String[] parts = t.split("\\b(brut|brute|broot)\\b", 2);
+              if (parts.length == 2) {
+                String q = parts[1].trim();
+                if (q.isEmpty()) { awakeUntil = System.currentTimeMillis() + 8000; say("Yes?"); }
+                else answer(q);
+              } else if (!t.isEmpty() && System.currentTimeMillis() < awakeUntil) {
+                awakeUntil = 0;
+                answer(t);
+              } else again(300);
+            }
+
+            @Override public void onError(int e) {
+              if (e == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) stopSelf();
+              else again(1000);
+            }
+
+            @Override public void onReadyForSpeech(Bundle b) {}
+            @Override public void onBeginningOfSpeech() {}
+            @Override public void onRmsChanged(float v) {}
+            @Override public void onBufferReceived(byte[] b) {}
+            @Override public void onEndOfSpeech() {}
+            @Override public void onPartialResults(Bundle b) {}
+            @Override public void onEvent(int t, Bundle b) {}
+
+            @Override public IBinder onBind(Intent i) { return null; }
+
+            @Override public void onDestroy() {
+              main.removeCallbacks(listen);
+              if (rec != null) rec.destroy();
+              tts.shutdown();
+              super.onDestroy();
+            }
+          }
+          EOF
+      - name: Build
+        run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
