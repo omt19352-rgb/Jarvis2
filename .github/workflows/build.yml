@@ -806,3 +806,409 @@ jobs:
         with:
           name: jarvis-apk
           path: app/build/outputs/apk/debug/app-debug.apk
+import 'dart:io';
+import 'dart:math';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:speech_to_text/speech_to_text.dart';
+import 'package:flutter_tts/flutter_tts.dart';
+import 'package:google_generative_ai/google_generative_ai.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:permission_handler/permission_handler.dart';
+import 'package:flutter_foreground_task/flutter_foreground_task.dart';
+import 'package:http/http.dart' as http;
+import 'package:image_picker/image_picker.dart';
+import 'package:image/image.dart' as img;
+import 'package:path_provider/path_provider.dart';
+
+void main() => runApp(const BrutApp());
+
+class BrutApp extends StatelessWidget {
+  const BrutApp({super.key});
+  @override
+  Widget build(BuildContext c) => MaterialApp(
+        title: 'Brut',
+        debugShowCheckedModeBanner: false,
+        theme: ThemeData.dark(),
+        home: const Home(),
+      );
+}
+
+enum Look { sphere, earth, ball }
+
+class Home extends StatefulWidget {
+  const Home({super.key});
+  @override
+  State<Home> createState() => _HomeState();
+}
+
+class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
+  static const phone = MethodChannel('phone');
+  final stt = SpeechToText();
+  final tts = FlutterTts();
+  final text = TextEditingController();
+  late AnimationController spin;
+  Look look = Look.sphere;
+  bool listening = false, speaking = false;
+  String lang = 'hi-IN';
+  String apiKey = '';
+  String reply = 'Mic dabao, type karo, ya "Brut" bolo';
+  List<String> history = [];
+  File? shown;
+
+  @override
+  void initState() {
+    super.initState();
+    spin = AnimationController(vsync: this, duration: const Duration(seconds: 12))..repeat();
+    tts.awaitSpeakCompletion(true);
+    load();
+    start();
+  }
+
+  Future<void> load() async {
+    final p = await SharedPreferences.getInstance();
+    setState(() {
+      apiKey = p.getString('key') ?? '';
+      lang = p.getString('lang') ?? 'hi-IN';
+      history = p.getStringList('history') ?? [];
+    });
+  }
+
+  Future<void> save() async {
+    final p = await SharedPreferences.getInstance();
+    await p.setStringList('history', history);
+  }
+
+  Future<void> start() async {
+    await Permission.microphone.request();
+    await Permission.notification.request();
+    FlutterForegroundTask.init(
+      androidNotificationOptions: AndroidNotificationOptions(
+        channelId: 'brut',
+        channelName: 'Brut',
+      ),
+      iosNotificationOptions: const IOSNotificationOptions(),
+      foregroundTaskOptions: ForegroundTaskOptions(eventAction: ForegroundTaskEventAction.nothing()),
+    );
+    await FlutterForegroundTask.startService(
+      notificationTitle: 'Brut',
+      notificationText: 'Brut chalu hai',
+    );
+    wakeLoop();
+  }
+
+  Future<void> wakeLoop() async {
+    while (mounted) {
+      if (!stt.isListening && !speaking && !listening) {
+        if (await stt.initialize()) {
+          await stt.listen(
+            localeId: lang,
+            listenFor: const Duration(seconds: 30),
+            pauseFor: const Duration(seconds: 4),
+            onResult: (r) {
+              final w = r.recognizedWords.toLowerCase();
+              final wake = RegExp('brut|bruht|ब्रूट|ब्रुट');
+              if (r.finalResult && wake.hasMatch(w)) {
+                final q = w.replaceAll(wake, '').trim();
+                if (q.isEmpty) {
+                  say('Haan, boliye');
+                } else {
+                  handle(q);
+                }
+              }
+            },
+          );
+        }
+      }
+      await Future.delayed(const Duration(seconds: 2));
+    }
+  }
+
+  Future<void> listen() async {
+    await stt.stop();
+    if (!await stt.initialize()) {
+      setState(() => reply = 'Mic nahi mil raha, permission check karo');
+      return;
+    }
+    setState(() => listening = true);
+    await stt.listen(
+      localeId: lang,
+      onResult: (r) {
+        if (r.finalResult) {
+          setState(() => listening = false);
+          handle(r.recognizedWords);
+        }
+      },
+    );
+    Future.delayed(const Duration(seconds: 15), () {
+      if (mounted && listening) setState(() => listening = false);
+    });
+  }
+
+  Future<void> handle(String q) async {
+    final l = q.toLowerCase();
+    bool has(String pattern) => RegExp(pattern).hasMatch(l);
+    try {
+      if (has('torch|टॉर्च|flashlight')) {
+        final on = !has(r'\boff\b|band|बंद');
+        await phone.invokeMethod('torch', on);
+        return say(on ? 'Torch chalu' : 'Torch band');
+      }
+      final n = RegExp(r'\d+').firstMatch(l)?.group(0);
+      if (has('volume|वॉल्यूम') && n != null) {
+        await phone.invokeMethod('volume', int.parse(n));
+        return say('Volume $n percent');
+      }
+      if (has('wifi|वाईफाई')) {
+        await phone.invokeMethod('wifi');
+        return say('Wifi settings khol di');
+      }
+      if (has('bluetooth|ब्लूटूथ')) {
+        await phone.invokeMethod('bluetooth');
+        return say('Bluetooth settings khol di');
+      }
+      if (has('whatsapp|व्हाट्सएप')) {
+        await phone.invokeMethod('openApp', 'com.whatsapp');
+        return say('WhatsApp khol raha hoon');
+      }
+      if (has('youtube|यूट्यूब')) {
+        await phone.invokeMethod('openApp', 'com.google.android.youtube');
+        return say('YouTube khol raha hoon');
+      }
+      final number = RegExp(r'\d{6,}').firstMatch(l.replaceAll(' ', ''))?.group(0);
+      if (has(r'\bcall\b|कॉल') && number != null) {
+        await phone.invokeMethod('call', number);
+        return say('Dialer khol diya');
+      }
+      if (has('photo banao|फोटो बनाओ|image banao')) {
+        return await makeImage(q);
+      }
+    } catch (e) {
+      return say('Yeh kaam nahi ho paya');
+    }
+    await ask(q);
+  }
+
+  Future<void> ask(String q) async {
+    if (q.trim().isEmpty) return;
+    if (apiKey.isEmpty) {
+      setState(() => reply = 'Settings mein Gemini key daalo');
+      return;
+    }
+    try {
+      final model = GenerativeModel(model: 'gemini-3.5-flash-lite', apiKey: apiKey);
+      final recent = history.length > 20 ? history.sublist(history.length - 20) : history;
+      final res = await model.generateContent(
+          [Content.text('${recent.join('\n')}\nUser: $q\nAssistant:')]);
+      final a = res.text ?? 'Jawab nahi mila';
+      history..add('User: $q')..add('Assistant: $a');
+      await save();
+      await say(a);
+    } catch (e) {
+      setState(() => reply = 'Error: $e');
+    }
+  }
+
+  Future<void> say(String s) async {
+    await stt.stop();
+    setState(() {
+      reply = s;
+      speaking = true;
+    });
+    await tts.setLanguage(lang);
+    await tts.speak(s);
+    if (mounted) setState(() => speaking = false);
+  }
+
+  Future<void> makeImage(String q) async {
+    final p = q.toLowerCase().replaceAll(RegExp('photo banao|फोटो बनाओ|image banao'), '').trim();
+    final url = Uri.parse('https://image.pollinations.ai/prompt/${Uri.encodeComponent(p)}');
+    setState(() => reply = 'Photo ban rahi hai...');
+    final r = await http.get(url);
+    if (r.statusCode != 200) throw Exception('Image failed');
+    final dir = await getTemporaryDirectory();
+    final f = File('${dir.path}/ai_${DateTime.now().millisecondsSinceEpoch}.jpg')
+      ..writeAsBytesSync(r.bodyBytes);
+    setState(() {
+      shown = f;
+      reply = 'Photo taiyaar hai';
+    });
+  }
+
+  Future<void> editPhoto(String mode) async {
+    final x = await ImagePicker().pickImage(source: ImageSource.gallery, maxWidth: 1280);
+    if (x == null) return;
+    var im = img.decodeImage(await x.readAsBytes());
+    if (im == null) return;
+    if (mode == 'bw') im = img.grayscale(im);
+    if (mode == 'bright') im = img.adjustColor(im, brightness: 1.3);
+    if (mode == 'blur') im = img.gaussianBlur(im, radius: 6);
+    if (mode == 'rotate') im = img.copyRotate(im, angle: 90);
+    final dir = await getTemporaryDirectory();
+    final f = File('${dir.path}/edit_${DateTime.now().millisecondsSinceEpoch}.jpg')
+      ..writeAsBytesSync(img.encodeJpg(im));
+    setState(() {
+      shown = f;
+      reply = 'Edit ho gaya';
+    });
+  }
+
+  Widget pick(Look v, IconData icon) => IconButton(
+        icon: Icon(icon, color: look == v ? Colors.cyanAccent : Colors.white70),
+        onPressed: () => setState(() => look = look == v ? Look.sphere : v),
+      );
+
+  void openSettings() {
+    final keyCtl = TextEditingController(text: apiKey);
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      builder: (sheet) => Padding(
+        padding: EdgeInsets.fromLTRB(20, 20, 20, MediaQuery.of(sheet).viewInsets.bottom + 20),
+        child: StatefulBuilder(
+          builder: (_, refresh) => Column(mainAxisSize: MainAxisSize.min, children: [
+            TextField(
+              controller: keyCtl,
+              obscureText: true,
+              decoration: const InputDecoration(labelText: 'Gemini API key'),
+            ),
+            DropdownButton<String>(
+              value: lang,
+              items: const [
+                DropdownMenuItem(value: 'hi-IN', child: Text('Hindi')),
+                DropdownMenuItem(value: 'en-IN', child: Text('English')),
+                DropdownMenuItem(value: 'mr-IN', child: Text('Marathi')),
+              ],
+              onChanged: (v) => refresh(() => lang = v!),
+            ),
+            ElevatedButton(
+              onPressed: () async {
+                final p = await SharedPreferences.getInstance();
+                await p.setString('key', keyCtl.text.trim());
+                await p.setString('lang', lang);
+                setState(() => apiKey = keyCtl.text.trim());
+                if (sheet.mounted) Navigator.pop(sheet);
+              },
+              child: const Text('Save'),
+            ),
+            TextButton(
+              onPressed: () async {
+                history.clear();
+                await save();
+              },
+              child: const Text('Clear memory'),
+            ),
+          ]),
+        ),
+      ),
+    );
+  }
+
+  void send(String v) {
+    handle(v);
+    text.clear();
+  }
+
+  @override
+  Widget build(BuildContext c) {
+    return Scaffold(
+      backgroundColor: Colors.black,
+      body: SafeArea(
+        child: Column(children: [
+          Align(
+            alignment: Alignment.topRight,
+            child: IconButton(icon: const Icon(Icons.settings), onPressed: openSettings),
+          ),
+          Expanded(
+            child: Center(
+              child: AnimatedBuilder(
+                animation: spin,
+                builder: (_, __) {
+                  final s = (listening || speaking) ? 1 + 0.06 * sin(spin.value * 24 * pi) : 1.0;
+                  return Transform.scale(
+                    scale: s,
+                    child: AspectRatio(
+                      aspectRatio: 1,
+                      child: CustomPaint(painter: Orb(look, spin.value)),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ),
+          Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+            pick(Look.earth, Icons.public),
+            pick(Look.ball, Icons.sports_cricket),
+          ]),
+          if (shown != null) SizedBox(height: 120, child: Image.file(shown!)),
+          Wrap(alignment: WrapAlignment.center, children: [
+            for (final m in ['bw', 'bright', 'blur', 'rotate'])
+              TextButton(onPressed: () => editPhoto(m), child: Text(m)),
+          ]),
+          Padding(
+            padding: const EdgeInsets.all(8),
+            child: Text(reply, maxLines: 4, overflow: TextOverflow.ellipsis, textAlign: TextAlign.center),
+          ),
+          FloatingActionButton(
+            onPressed: listen,
+            backgroundColor: listening ? Colors.redAccent : Colors.cyan,
+            child: const Icon(Icons.mic),
+          ),
+          Padding(
+            padding: const EdgeInsets.all(12),
+            child: TextField(
+              controller: text,
+              textInputAction: TextInputAction.send,
+              onSubmitted: send,
+              decoration: InputDecoration(
+                hintText: 'Yahan type karo',
+                suffixIcon: IconButton(icon: const Icon(Icons.send), onPressed: () => send(text.text)),
+              ),
+            ),
+          ),
+        ]),
+      ),
+    );
+  }
+}
+
+class Orb extends CustomPainter {
+  final Look look;
+  final double t;
+  Orb(this.look, this.t);
+
+  @override
+  void paint(Canvas cv, Size sz) {
+    final c = Offset(sz.width / 2, sz.height / 2);
+    final r = min(sz.width, sz.height) / 2 - 12;
+    if (look == Look.ball) {
+      cv.drawCircle(c, r, Paint()..color = const Color(0xFFB71C1C));
+      final seam = Paint()
+        ..color = Colors.white
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 3;
+      cv.drawLine(c.translate(-6, -r), c.translate(-6, r), seam);
+      cv.drawLine(c.translate(6, -r), c.translate(6, r), seam);
+      return;
+    }
+    const n = 420;
+    final golden = pi * (3 - sqrt(5));
+    for (int i = 0; i < n; i++) {
+      final y = 1 - 2 * i / (n - 1);
+      final rad = sqrt(1 - y * y);
+      final a = golden * i;
+      final ang = a + t * 2 * pi;
+      final z = sin(ang) * rad;
+      if (z < -0.15) continue;
+      Color col = Colors.white;
+      if (look == Look.earth) {
+        col = sin(a * 0.9 + 1) + cos(y * 4) > 0.9 ? Colors.greenAccent : Colors.blueAccent;
+      }
+      cv.drawCircle(c.translate(cos(ang) * rad * r, y * r), 1.2 + 1.6 * ((z + 1) / 2),
+          Paint()..color = col.withOpacity(0.35 + 0.65 * ((z + 1) / 2)));
+    }
+  }
+
+  @override
+  bool shouldRepaint(Orb o) => true;
+}
